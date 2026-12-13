@@ -103,6 +103,7 @@ def main() -> int:
         print(f"absorption.py not found at {script}. Set ABSORPTION_DIR to the DR16Q ABSORPTION directory.")
         return 1
     csv_path, norm_dir = resolve(args.case_dir, args.mode)
+    print(f"absorption.py inputs: {csv_path.name} and {norm_dir}")
     spec_dir, temp = spectrum_dir(args.case_dir.resolve(), csv_path, norm_dir)
     try:
         completed = subprocess.run(

@@ -1,6 +1,6 @@
 """
 This program creates ML-reconstructed unabsorbed continuua for SDSS quasar spectra
-using a modified version of SpenderQ (located in SpenderQ.py). On start-up it asks
+using a modified version of SpenderQ (located in SpenderQ.py). At runtime it asks
 "Analyze multi-epoch spectra using ratios?":
 
     Y  Reconstruct both observations of each quasar, then write epoch vs epoch ratios,
@@ -16,11 +16,22 @@ It then asks "Convert output to rest frame (Y) or keep in observed frame (N)?". 
 wavelength column of the recon_norm_ratios/ or recon_norm_individual/ txt files as
 wavelength / (1 + z); N keeps observed wavelengths. Plots are unaffected.
 
+It then asks "Run tests? (Y/N):". Y waits until the run finishes, then writes one PDF to
+tests/<case directory name>.pdf: a count of passed quasars, then one page per quasar.
+If tests are on, it asks "Include absorption detection via run_absorption.py?". Y runs
+that script on the files just written. Multi-epoch (Y) uses <case>_recon_ratios_norm.csv
+and the ratio text files in recon_norm_ratios/. Individual epochs (N) use
+<case>_recon_norm_individual.csv and recon_norm_individual/. The absorption plot is
+added to the bottom of each quasar page, with the detected velocity ranges printed there.
+
 @author: Madaly
 """
 
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+import subprocess
 import sys
+import time
 
 import torch
 
@@ -48,6 +59,7 @@ CASE_DIR = Path("dat/Dense_Lya")
 CSV_PATH = CASE_DIR / "J2318_list_fits.csv"
 #CSV_PATH = CASE_DIR / "NV_variability_list_fits.csv"
 SHOW_PLOT = False # Set to True to show all plots
+N_WORKERS = 4  # individual spectra reconstructed at once. The ratio path stays one quasar at a time. One worker per machine core reccomended.
 
 ########################################################################################################################################
 
@@ -66,6 +78,25 @@ def ask_use_ratios():
         if answer in ("Y", "N"):
             return answer == "Y"
         print("Please enter Y or N.")
+
+
+def ask_yes_no(prompt):
+    """Prompt until the user answers Y or N."""
+    while True:
+        answer = input(prompt).strip().upper()
+        if answer in ("Y", "N"):
+            return answer == "Y"
+        print("Please enter Y or N.")
+
+
+def ask_run_tests():
+    """Prompt user to answer Y or N. True means build the passed-spectra PDF after the run."""
+    return ask_yes_no("Run tests? (Y/N): ")
+
+
+def ask_include_absorption():
+    """Prompt user to answer Y or N. True means run absorption.py and add its plot."""
+    return ask_yes_no("Include absorption detection via run_absorption.py? (Y/N): ")
 
 
 def ask_rest_frame():
@@ -90,7 +121,7 @@ def mark_complete(marker, rest_frame, failure=""):
 
 
 def emission_marker(rest_frame, emission_passed):
-    """Marker text for one individual epoch: wavelength frame plus the emission-line result."""
+    """Marker text for one individual epoch: wavelength frame plus the emission line result."""
     flag = "emission-pass" if emission_passed else "emission-fail"
     return f"{frame_name(rest_frame)} {flag}"
 
@@ -268,33 +299,103 @@ def run_quasar_individual(quasar, model, rest_frame=False, summary=None):
     return saved
 
 
+_WORKER_MODEL = None
+
+
+def _init_worker():
+    """Load SpenderQ once in each process. Plots go to files, so use a non-interactive backend."""
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    global _WORKER_MODEL
+    torch.set_grad_enabled(False)
+    _WORKER_MODEL = SpenderQ(MODEL_NAME)
+
+
+def reconstruct_one(job):
+    """Pool entry: one spectrum. Returns plain values the main process can write to SUMMARY.csv."""
+    fits_path = Path(job["fits"])
+    kept, passed = reconstruct_individual_spectrum(
+        fits_path, job["z"], _WORKER_MODEL, job["rest_frame"]
+    )
+    return {
+        "txt": str(kept),
+        "z": job["z"],
+        "spectrum": plate_mjd_fiber(fits_path),
+        "name": job["name"],
+        "passed": passed,
+    }
+
+
+def individual_jobs(quasars, rest_frame):
+    """One job per FITS file that is present. Missing files are reported here"""
+    jobs = []
+    for quasar in quasars:
+        if not quasar["observations"]:
+            print(f"  [skip] {quasar['name']}: no observation filenames in {CSV_PATH.name}")
+            continue
+        qso_dir = CASE_DIR / quasar_dir(quasar["name"])
+        for fits_path in existing_fits(qso_dir, quasar["observations"]):
+            jobs.append({
+                "fits": str(fits_path),
+                "z": quasar["redshift"],
+                "name": quasar["name"],
+                "rest_frame": rest_frame,
+            })
+    return jobs
+
+
 if __name__ == "__main__":
     torch.set_grad_enabled(False)  # We are not training the model, only running inference (aka running the model forward)
 
     use_ratios = ask_use_ratios()
     rest_frame = ask_rest_frame()
+    run_tests = ask_run_tests()
+    include_absorption = ask_include_absorption() if run_tests else False
+    started = time.perf_counter()
     if use_ratios:
-        run_quasar, out_dir, csv_suffix = run_quasar_ratios, RECON_NORM_RATIOS_DIR, "recon_ratios_norm"
+        out_dir, csv_suffix = RECON_NORM_RATIOS_DIR, "recon_ratios_norm"
     else:
-        run_quasar, out_dir, csv_suffix = run_quasar_individual, RECON_NORM_INDIVIDUAL_DIR, "recon_norm_individual"
+        out_dir, csv_suffix = RECON_NORM_INDIVIDUAL_DIR, "recon_norm_individual"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     quasars = read_quasar_csv(CSV_PATH)
     print(f"Found {len(quasars)} quasar(s) in {CSV_PATH}")
-    model = SpenderQ(MODEL_NAME)
 
     summary_entries = []
     summary = SummaryWriter(CASE_DIR / "SUMMARY.csv")
+    finished = False
     try:
-        for quasar in quasars:
-            if not quasar["observations"]:
-                print(f"  [skip] {quasar['name']}: no observation filenames in {CSV_PATH.name}")
-                continue
-            for txt in run_quasar(quasar, model, rest_frame, summary):
-                summary_entries.append((txt, quasar["redshift"]))
+        if use_ratios:
+            model = SpenderQ(MODEL_NAME)
+            for quasar in quasars:
+                if not quasar["observations"]:
+                    print(f"  [skip] {quasar['name']}: no observation filenames in {CSV_PATH.name}")
+                    continue
+                for txt in run_quasar_ratios(quasar, model, rest_frame, summary):
+                    summary_entries.append((txt, quasar["redshift"]))
+        else:
+            # Each process loads the model itself. The summary file is written here, after they finish.
+            jobs = individual_jobs(quasars, rest_frame)
+            print(f"Reconstructing {len(jobs)} spectrum(s) with {N_WORKERS} processes")
+            with ProcessPoolExecutor(max_workers=N_WORKERS, initializer=_init_worker) as pool:
+                results = list(pool.map(reconstruct_one, jobs))
+            for row in results:
+                summary.write(row["spectrum"], row["name"], row["passed"], EMISSION_LINE_CHECK)
+                summary_entries.append((Path(row["txt"]), row["z"]))
+        finished = True
     finally:
         summary.close()
 
     if summary_entries:
         # Column layout is the input format of the absorption search from DR16Q repository.
         save_absorption_csv(CASE_DIR / f"{CASE_DIR.resolve().name}_{csv_suffix}.csv", summary_entries)
+    if run_tests and finished:
+        script = Path(__file__).resolve().parent / "bin" / "passed_spectra_pdf.py"
+        command = [
+            sys.executable, str(script), str(CASE_DIR),
+            "--mode", "ratios" if use_ratios else "individual",
+        ]
+        if include_absorption:
+            command.append("--absorption")
+        command.extend(["--analyze-seconds", f"{time.perf_counter() - started:.3f}"])
+        subprocess.run(command, check=False)
